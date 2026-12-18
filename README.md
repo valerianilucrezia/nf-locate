@@ -1,225 +1,204 @@
-# nf-locate pipeline
-Nextflow pipeline for pre-processing long-reads data and calling allele-specific copy number and methylation events.
+# nf-locate
 
-The pipeline can be run under 2 different settings, specified using the `shortread` parameter:
-- `shortread = false`: tumor-normal matched long-read data (2 `.bam` files)
-- `shortread = true`: tumor long-read and normal short-read data (2 `.bam` files)
+Nextflow DSL2 pipeline for preprocessing long-read cancer sequencing data and running **[LOCATE v1.4](https://github.com/caravagnalab/locate)** for allele-specific copy-number inference, CN-aware haplotype-resolved methylation classification (CpG, refTSS promoter, and core TSS), and somatic SNV haplotype phasing.
 
-When `run_locate = true` (default), the pipeline also runs the [LOCATE](https://github.com/valerianilucrezia/locate) package directly as part of the workflow, performing segmentation, copy-number inference, and methylation analysis on the pipeline outputs.
+The pipeline supports two sequencing designs controlled by `--shortread`:
+- `shortread = false`: matched tumour–normal long-read ONT data (2 `.bam`/`.cram` files).
+- `shortread = true`: tumour long-read ONT + matched normal short-read data (e.g. patient-derived organoids).
 
-# Pipeline overview
-The data pre-processing pipeline is composed by the following steps:
-- `somatic variant calling` (tumor vs normal, via clairS; controlled by `--run_somatic_calling`)
-- `variant calling` (tumor and normal, via clair3 / mpileup)
-- `phasing` (longphase/whatshap on the normal, haplotagging the tumor, haplotagphase on the tumor)
-- `population phasing & haplotype correction` (shapeit4 + battenberg-based BAF segmentation)
-- `methylation` (haplotype-specific: whatshap split + modkit + dmr on the corrected haplotag BAM; non-haplotype-specific: modkit + dmr on the unsplit BAMs, controlled by `--run_modkit`)
-- `locate` (segmentation → copy-number inference → methylation inference + ASM, via [LOCATE](https://github.com/valerianilucrezia/locate); controlled by `--run_locate`)
+When `--run_locate true` is enabled (or via `--from_battenberg true` / `--locate_only true`), the pipeline executes the integrated LOCATE v1.4 subworkflows directly inside `docker://lvaleriani/locate:v1.4` (`LOCATE_CN`, `LOCATE_METHYLATION` / `LOCATE_METHYLATION_TUMOUR_ONLY`, and `LOCATE_SOMATIC`).
+
+---
+
+## Pipeline Overview
+
+1. **Somatic variant calling** (`CLAIRS`, optional via `--run_somatic_calling true` or standalone `--somatic_only true`).
+2. **Germline variant calling & read phasing** (`CLAIR3` / `MPILEUP`, `LONGPHASE` on ONT normal or `WHATSHAP` on short-read normal, `HAPLOTAG_BAM`, `HAPLOTAGPHASE`).
+3. **Population phasing & Battenberg haplotype correction** (`SHAPEIT4` + `BATTENBERG_PHASE`, emitting both `*_battenberg.vcf.gz` for `LOCATE_CN` and `*_battenberg_haplotag.vcf.gz` for chromosome-scale haplotagging of short-read-normal cohorts).
+4. **Haplotype-consistent tumour & normal methylation** (`HAPLOTAG_BAM_T_CORRECTED` → `SPLIT_HAPLOTYPE` → `MODKIT` + `DMR`, plus full-depth total-BAM `MODKIT_T` for unphased/LOH recovery):
+   - **Matched ONT (`shortread = false`, default `methylation_shared_normal_frame = true`)**: both normal and tumour BAMs are haplotagged with normal `LONGPHASE.out.vcf`, guaranteeing exact `H1`/`H2` correspondence across the genome — including pure LOH/CNLOH arms.
+   - **Short-read normal (`shortread = true`)**: tumour BAM is haplotagged with Battenberg-corrected chromosome-scale `SHAPEIT4` (`*_battenberg_haplotag.vcf.gz`).
+5. **LOCATE v1.4 copy-number inference (`LOCATE_CN`)**: genome-wide DR renormalization, optional somatic VAF alignment, 30 kb binning, exact autocorrelation-aware multivariate **PELT** segmentation, segment-level Clonal HMM + SVI with calibrated 2D `(purity, ploidy)` & per-segment CN posteriors, plus genome-wide (`*_cn_plot.png`) and 4-panel inference diagnostic (`*_cn_diagnostic_plot.png`) plots.
+6. **LOCATE v1.4 CN-aware methylation (`LOCATE_METHYLATION` / `LOCATE_METHYLATION_TUMOUR_ONLY`)**: oriented `(CN_h1, CN_h2)` mapping (`BUILD_CN_HAPLOTYPE_MAP`), lossless CpG table preparation (`PREPARE_TABLE_METHYLATION`), exact batched 2D quadrature **U / S / C**, **ASM**, **TSM**, **NSM**, and full-depth total-BAM **`L2_total`** classification (`CLASSIFY_POSTERIOR`), and refTSS **promoter + core TSS (±200 bp)** aggregation (`AGGREGATE_PROMOTERS`).
+7. **LOCATE v1.4 somatic SNV phasing (`LOCATE_SOMATIC`)**: assigns somatic SNVs to `H1`/`H2` directly from the haplotagged tumour BAM (`PHASE_SOMATIC`), flags CN deletion conflicts and low-mappability regions, and infers haplotype-specific clonal multiplicity and timing.
 
 <img width="4300" height="1821" alt="nextflow_pipeline" src="https://github.com/user-attachments/assets/604fc289-e60e-4e57-af64-09a22e3fd0af" />
 
-## Tools used:
-- `variant_calling`
-  - [clairS](https://github.com/HKU-BAL/ClairS)
-  - [clairTO](https://github.com/HKU-BAL/ClairS-TO)
-  - [clair3](https://github.com/HKU-BAL/Clair3)
-- `pileup_phasing`
-  - [mpileup](http://www.htslib.org/doc/samtools-mpileup.html)
-  - [whatshap](https://github.com/whatshap/whatshap)
-    - `phase`, `haplotag` and `split` commands
-  - [longphase](https://github.com/twolinin/longphase)
-    - `modcall` and `phase` commands (long-read branch only)
-  - [shapeit4](https://github.com/odelaneau/shapeit4)
-- `haplotype correction`
-  - [Battenberg](https://github.com/Wedge-Oxford/battenberg) (`getMad` + `selectFastPcf` for BAF-based PCF segmentation)
-- `methylation`
-  - [modkit](https://github.com/nanoporetech/modkit)
-    - `pileup` and `dmr` commands
-- `locate`
-  - [LOCATE](https://github.com/valerianilucrezia/locate)
+### Tools Used
+- **Variant calling**: [ClairS](https://github.com/HKU-BAL/ClairS), [Clair3](https://github.com/HKU-BAL/Clair3), [samtools mpileup](http://www.htslib.org/doc/samtools-mpileup.html)
+- **Phasing & haplotagging**: [LongPhase](https://github.com/twolinin/longphase), [WhatsHap](https://github.com/whatshap/whatshap), [SHAPEIT4](https://github.com/odelaneau/shapeit4)
+- **Haplotype BAF correction**: [Battenberg](https://github.com/Wedge-Oxford/battenberg) (`getMad` + `selectFastPcf`)
+- **Methylation pileup**: [modkit](https://github.com/nanoporetech/modkit) (`pileup` and `dmr`)
+- **Copy number, methylation & somatic phasing**: [LOCATE](https://github.com/caravagnalab/locate) (`docker://lvaleriani/locate:v1.4`)
 
+---
 
-# How to run the pipeline
+## How to Run
+
+### 1. Full end-to-end pipeline
+
 ```bash
 nextflow run main.nf \
- -profile <PROFILE> \
- --input <INPUT CSV> \
- --outdir <OUTPUT DIR>
+    -profile singularity \
+    --input samplesheet.csv \
+    --outdir results/ \
+    --shortread false \
+    --run_somatic_calling true \
+    --run_locate true \
+    --reftss_promoters /path/to/reftss_promoters.csv
 ```
 
-## Running somatic variant calling alongside the full pipeline
-Somatic variant calling (`CLAIRS`) is skipped by default. To include it as part of a full pipeline run, set `--run_somatic_calling true`:
+### 2. Re-run cleanly from `BATTENBERG_PHASE` downward (`--from_battenberg true`)
+
+Reuses already-completed upstream outputs (`split/`, `haplotagphase/`, `shapeit4/`, `longphase/` or `whatshap/`, `variant_calling/clairS/`, and normal `modkit/` when `shortread = false`) and re-runs `BATTENBERG_PHASE`, tumour haplotagging, tumour H1/H2/total `modkit`, `LOCATE_CN`, `LOCATE_METHYLATION` (or `LOCATE_METHYLATION_TUMOUR_ONLY`), and `LOCATE_SOMATIC`:
+
 ```bash
 nextflow run main.nf \
- -profile <PROFILE> \
- --input <INPUT CSV> \
- --outdir <OUTPUT DIR> \
- --run_somatic_calling true
+    -profile singularity \
+    --from_battenberg true \
+    --upstream_dir /path/to/previous_results \
+    --locate_samples "1395,1437,1937,1954,2009" \
+    --shortread false \
+    --reftss_promoters /path/to/reftss_promoters.csv \
+    --outdir results_v1.4/
 ```
 
-## Running only somatic variant calling
-To run just the `CLAIRS` somatic variant calling step (tumor vs normal) without the rest of the pipeline, set `--somatic_only true`:
+### 3. Run only LOCATE stages (`--locate_only true`) or only ClairS (`--somatic_only true`)
+
 ```bash
-nextflow run main.nf \
- -profile <PROFILE> \
- --input <INPUT CSV> \
- --outdir <OUTPUT DIR> \
- --somatic_only true
+# LOCATE_CN + LOCATE_METHYLATION from already-completed modkit/battenberg/longphase outputs
+nextflow run main.nf -profile singularity \
+    --locate_only true --upstream_dir /path/to/results --locate_samples "1395" \
+    --reftss_promoters /path/to/reftss_promoters.csv --outdir results_locate/
+
+# Somatic variant calling only
+nextflow run main.nf -profile singularity \
+    --somatic_only true --input samplesheet.csv --outdir results_somatic/
 ```
+
+---
 
 ## Samplesheet
-Minimal input csv file (`params.input`), validated against `assets/schema_input.json`:
+
+Minimal CSV (`--input`), validated against `assets/schema_input.json`:
 
 ```csv
 sampleID,tumor_alignment,tumor_alignment_index,normal_alignment,normal_alignment_index
 s1,s1_tumor.bam,s1_tumor.bam.bai,s1_normal.bam,s1_normal.bam.bai
 ```
 
-| Column                   | Description                                                    |
-| ------------------------ | --------------------------------------------------------------- |
-| `sampleID`                | Sample identifier. _Required_                                   |
-| `tumor_alignment`         | `.bam` or `.cram` of the tumor sample. _Required_                |
-| `tumor_alignment_index`   | `.bai`/`.crai`/`.csi` index of the tumor alignment. _Required_  |
-| `normal_alignment`        | `.bam` or `.cram` of the normal sample. _Optional_               |
-| `normal_alignment_index`  | `.bai`/`.crai`/`.csi` index of the normal alignment. _Optional_ |
+| Column | Description |
+| ------ | ----------- |
+| `sampleID` | Sample identifier. *Required* |
+| `tumor_alignment` | `.bam` or `.cram` of the tumour sample. *Required* |
+| `tumor_alignment_index` | `.bai`/`.crai`/`.csi` index of the tumour alignment. *Required* |
+| `normal_alignment` | `.bam` or `.cram` of the normal sample. *Optional* |
+| `normal_alignment_index` | `.bai`/`.crai`/`.csi` index of the normal alignment. *Optional* |
+
+---
 
 ## Parameters
 
-> **Note:** boolean parameters (`shortread`, `run_locate`, `run_segmentation`, `run_somatic_calling`, `somatic_only`, `run_modkit`) must be passed as the lowercase literals `true` or `false` (e.g. `--run_locate false`), not `1`/`0` or `True`/`False`.
+> **Note:** Pass boolean flags as lowercase `true`/`false` (e.g. `--run_locate true`), not `1`/`0` or `True`/`False`.
 
-### General
-| Parameter           | Default | Description                                                                                  |
-| ------------------- | ------- | --------------------------------------------------------------------------------------------- |
-| `input`              | `null`  | Path to the input samplesheet (CSV). _Required_                                              |
-| `outdir`             | `null`  | Output directory. _Required_                                                                  |
-| `shortread`          | `true`  | `true`: tumor long-read + normal short-read. `false`: tumor-normal matched long-read.        |
-| `test_chromosomes`   | `null`  | Optional list of chromosomes to restrict the run to (e.g. `[21, 22]`). `null` = all of `1..22`. |
-| `run_somatic_calling`| `false` | Run somatic variant calling (`CLAIRS`, tumor vs normal) as part of the full pipeline. Set to `true` to enable. |
-| `somatic_only`       | `false` | Run only somatic variant calling (`CLAIRS`) and skip the rest of the pipeline. |
-| `run_modkit`         | `false` | Run the non-haplotype-specific methylation block (`modkit` + `dmr` on the unsplit tumor/normal BAMs). Set to `true` to enable. |
-| `publish_dir_mode`   | `copy`  | Nextflow `publishDir` mode used by all processes.                                              |
-
-### Reference genome
-| Parameter     | Description                                  |
-| -------------- | ----------------------------------------------- |
-| `ref_genome`   | Path to the reference genome FASTA. _Required_  |
-| `ref_fai`      | Path to the `.fai` index of `ref_genome`. _Required_ |
-
-### Reference resources (dbSNP / SHAPEIT4 maps / 1000G panel)
-These three parameters point to pre-downloaded reference data used for
-population phasing with SHAPEIT4 (common SNPs VCF, genetic maps, 1000G phase3
-GRCh38 panel). If left as `null`, the pipeline automatically downloads and
-prepares them per-chromosome via the `DOWNLOAD_REFERENCES` subworkflow
-(cached under `${outdir}` so subsequent runs reuse them).
-
-| Parameter | Default | Description                                                                 |
-| ---------- | ------- | ------------------------------------------------------------------------------ |
-| `vcf`      | `null`  | Path to a directory of per-chromosome dbSNP common-SNPs VCFs (e.g. `chr21.vcf.gz`). If `null`, downloaded from NCBI dbSNP151. |
-| `map`      | `null`  | Path to a directory of per-chromosome SHAPEIT4 genetic maps (e.g. `chr21.b38.gmap.gz`). If `null`, downloaded from [odelaneau/shapeit4](https://github.com/odelaneau/shapeit4/tree/master/maps). |
-| `bcf`      | `null`  | Path to a directory of per-chromosome 1000G phase3 GRCh38 reference panel BCFs/VCFs. If `null`, downloaded from the EBI 1000genomes GRCh38 release. |
-
-### LOCATE inference
-
-These parameters control the integrated [LOCATE](https://github.com/valerianilucrezia/locate) subworkflow (`LOCATE_CN` + `LOCATE_METHYLATION`). Set `run_locate = false` to skip all LOCATE steps and produce only the upstream pipeline outputs.
+### General & Entry Points
 
 | Parameter | Default | Description |
 | --------- | ------- | ----------- |
-| `run_locate` | `true` | Run the LOCATE subworkflow (segmentation + CN inference + methylation inference + ASM). Set to `false` to skip. |
-| `run_segmentation` | `true` | Run multivariate ClaSP segmentation before CN inference and pass breakpoints as a prior. Set to `false` to run CN inference without a segmentation prior. |
-| `locate_baf_field` | `BAF_H1` | INFO field extracted from the Battenberg VCF as the BAF signal. |
-| `locate_dp_tumor_field` | `DP_T` | INFO field extracted from the Battenberg VCF as the raw tumor depth. |
-| `locate_dp_normal_field` | `DP_N` | INFO field extracted from the Battenberg VCF as the raw normal depth. |
-| `segmentation_mode` | `max` | ClaSP score combination mode (`max`, `sum`, `mult`). |
-| `segmentation_frequencies` | `vaf,baf,dr` | Comma-separated signal columns used for segmentation. |
-| `segmentation_window_size` | `suss` | ClaSP window size method (`suss`, `fft`, `acf`) or an integer. |
-| `cn_steps` | `2000` | SVI optimisation steps for CN inference. |
-| `cn_lr` | `0.05` | Adam learning rate for CN inference. |
-| `cn_guide` | `delta` | Variational guide: `delta` (MAP) or `normal` (mean-field). |
-| `cn_hidden_dim` | `3` | Number of CN states per allele. |
-| `cn_prior_purity` | `0.9` | Prior tumour purity. |
-| `cn_prior_ploidy` | `2.0` | Prior tumour ploidy. |
-| `cn_bp_strength` | `3.0` | Strength of the breakpoint prior on HMM transition logits. |
-| `cn_min_seg_len` | `1` | Minimum consecutive positions for a CN state run (post-processing). |
-| `methylation_model` | `binomial` | Likelihood for betaT inference: `binomial` or `betabinom`. |
-| `methylation_lr` | `1e-2` | Adam learning rate for methylation SVI. |
-| `methylation_steps` | `6000` | SVI iterations for methylation inference. |
-| `asm_a` | `1.0` | Beta prior shape $a$ for ASM analysis. |
-| `asm_b` | `1.0` | Beta prior shape $b$ for ASM analysis. |
-| `asm_pi` | `0.5` | Prior probability of ASM ($H_1$). |
-| `asm_n_draws` | `200` | Latent tumour-only count realizations drawn per site for the ASM Bayes-factor confidence interval. |
+| `input` | `null` | Input samplesheet CSV (required for full run and `--somatic_only`). |
+| `outdir` | `null` | Output directory. *Required* |
+| `shortread` | `true` | `true`: tumour ONT + normal short-read; `false`: matched tumour–normal ONT. |
+| `test_chromosomes` | `null` | Optional chromosome list (e.g. `[21, 22]`); `null` = autosomes `1..22`. |
+| `run_somatic_calling` | `false` | Run `CLAIRS` somatic SNV calling in the full workflow. |
+| `somatic_only` | `false` | Run only `CLAIRS` and skip the rest of the pipeline. |
+| `run_modkit` | `false` | Also run unsplit normal `modkit` + tumour-vs-normal `dmr`. |
+| `run_locate` | `false` | Enable integrated LOCATE v1.4 subworkflows in the full workflow. |
+| `from_battenberg` | `false` | Re-run from `BATTENBERG_PHASE` downward using `upstream_dir` + `locate_samples`. |
+| `locate_only` | `false` | Run only `LOCATE_CN` + `LOCATE_METHYLATION` from `upstream_dir` + `locate_samples`. |
+| `upstream_dir` | `null` | Completed upstream results directory for `--from_battenberg` / `--locate_only`. |
+| `locate_samples` | `null` | Comma-separated sample IDs for `--from_battenberg` / `--locate_only`. |
+| `locate_image` | `docker://lvaleriani/locate:v1.4` | Container image (or local `.sif` path) used by all `locate` processes. |
+| `publish_dir_mode` | `copy` | Nextflow `publishDir` mode. |
 
-> **LOCATE steps run at the granularity their statistics require, not
-> uniformly per chromosome.** `PREPARE_TABLE_VCF` and segmentation still run
-> per chromosome (parallelized across the pipeline as before), but depth-
-> ratio normalization and copy-number inference operate genome-wide: BAF/DR
-> tables from all chromosomes for a sample are concatenated and DR is
-> renormalized once across the whole genome before `CN_INFERENCE` runs, and
-> `MERGE_BREAKPOINTS` combines every chromosome's segmentation output (with
-> a forced breakpoint at each chromosome's start) into one genome-wide
-> breakpoint prior. This matters because DR is a ratio normalized by its own
-> mean — normalizing it one chromosome at a time silently erases real
-> whole-chromosome gains/losses, and CN segments must never span two
-> physically unrelated chromosomes. These fixes live in the shared `locate`
-> library (`prepare-table renormalize-dr`, `prepare-table
-> merge-breakpoints`'s chromosome-boundary forcing, and a corrected
-> multivariate ClaSP recursion that no longer misses transitions on
-> "sandwich" BAF/DR patterns) — this pipeline picks them up automatically
-> once its container/environment is rebuilt against a `locate` version that
-> includes them, no workflow changes required. Haplotype methylation tables
-> (`PREPARE_TABLE_METHYLATION`) are built with tumour/normal H1-H2 orientation
-> correction (`locate prepare-table from-bed --tumor-vcf/--normal-vcf`): phasing
-> labels H1/H2 arbitrarily per phase block and per sample, so the normal's H1 is
-> only by chance the tumour's H1. The tumour (`BATTENBERG_PHASE`) and normal
-> (`LONGPHASE`) phased VCFs are joined per sample/chromosome and passed through
-> (`--methylation_reorient`, default `true`, long-read branch); the resulting
-> `orientation_resolved` column restricts TSM/NSM to CpGs with a confirmed
-> haplotype correspondence. With `--methylation_reorient false` the tumour/normal
-> comparison is left uncorrected.
+### Reference Genome & Phasing Resources
 
-## Compute resources
-Per-process defaults live in `config/base.config`, keyed by Nextflow labels
-(`withLabel:`), not hardcoded per-process — a process opts in to a label in
-its own module file. Sizes below were set from a real full-size run's
-`execution_trace` (CASTLE sample 1395, all 22 chromosomes), not estimated:
+| Parameter | Default | Description |
+| --------- | ------- | ----------- |
+| `ref_genome` / `ref_fai` | GRCh38 path | Reference FASTA and `.fai` index. |
+| `vcf` / `map` / `bcf` | `null` | Directories of per-chromosome dbSNP VCFs, SHAPEIT4 genetic maps, and 1000G GRCh38 panels (auto-downloaded via `DOWNLOAD_REFERENCES` if `null`). |
+| `centromere_bed` | `null` | Optional centromere BED (`chrom, start, end`) for splitting expanded CN segments. |
+| `low_mappability_bed` | GRCh38 ENCODE TSV | Low-mappability regions excluded from CN inference and flagged (`in_low_mappability`) in `PHASE_SOMATIC`. |
+| `model_name` / `platform` | `r941_prom_sup_g5014` / `ont_r9_guppy` | ONT basecalling model and platform string for Clair3/ClairS. |
 
-| Label | Memory | Used by | Why |
-| ----- | ------ | ------- | --- |
-| `process_high` | `16.GB * task.attempt` | `CN_INFERENCE`, `CLASSIFY_POSTERIOR`, `samtools_index`, `longphase` | CN inference and the per-CpG taxonomy classifier both peaked around 5GB on a full chromosome-scale sample; 16GB leaves ~3x headroom. |
-| `process_high_mem` | `96.GB * task.attempt` | `METHYLATION_INFERENCE` | The older per-CpG `infer-asm`/BF10 path scales with chromosome size and peaked at 70.6GB on chr1 (68.5GB chr2, 58.4GB chr7) — needs its own, much larger label rather than sharing `process_high`. |
+### LOCATE v1.4 Segmentation & Copy Number
 
-`CN_INFERENCE`'s low footprint depends on a `locate` fix (v1.3+): the SVI
-training loop was always cheap, but the one-shot post-training decode step
-built an unused gradient graph (no `torch.no_grad()`) and the diagnostics
-step drew 1,000 pointless posterior samples even with `cn_guide = "delta"`
-(a point-estimate guide with no real posterior spread) — together these
-made memory climb unboundedly after training finished, regardless of how
-much was allocated (confirmed OOM at 64/128/192/256GB before the fix). On a
-`locate` image older than v1.3, `CN_INFERENCE` needs a much larger
-allocation and can still fail.
+| Parameter | Default | Description |
+| --------- | ------- | ----------- |
+| `run_segmentation` | `true` | Run segmentation before CN inference (required for segment-pooled purity/ploidy inference). |
+| `segmentation_method` | `pelt` | `pelt` (exact autocorrelation-aware multivariate PELT), `binseg`, or `clasp`. |
+| `segmentation_bin_size` | `30000` | Genomic bin width in bp (`0` disables binning). |
+| `segmentation_frequencies` | `baf,dr` | Signal columns for segmentation. |
+| `segmentation_min_seg_size` | `12` | Minimum segment length (bins) for `pelt`/`binseg`. |
+| `segmentation_bic_scale` | `6.0` | BIC penalty multiplier. |
+| `segmentation_autocorr_block` | `4` | Autocorrelation noise block size (bins). |
+| `segmentation_winsor_k` | `5.0` | Local rolling-median winsorization threshold in $\sigma$. |
+| `segmentation_max_gap_bp` | `3000000` | Split chromosome arms across gaps `> 3 Mb`. |
+| `segmentation_refine_radius` / `segmentation_min_effect` | `6` / `0.8` | Local breakpoint refinement radius and MAD effect filter. |
+| `cn_steps` / `cn_lr` / `cn_guide` | `500` / `0.05` / `delta` | SVI optimization steps, learning rate, and guide (`delta` or `normal`). |
+| `cn_hidden_dim` / `cn_sample_type` | `6` / `clinical` | Max CN per allele and purity/ploidy prior family (`clinical` or `cell_line`). |
+| `cn_prior_purity` / `cn_prior_ploidy` | `null` / `null` | Optional soft prior anchors (learned from data unless `cn_fix_* = true`). |
+| `cn_posterior_block_size` | `500.0` | Effective SNP block size for calibrated 2D `(purity, ploidy)` and CN posteriors. |
+| `cn_same_haplotag_frame` / `cn_accept_provisional` | `true` / `true` | Emit oriented `(CN_h1, CN_h2)` intervals in the exact BAM haplotag frame. |
 
-### Long-read basecalling
-| Parameter     | Default                  | Description                                  |
-| -------------- | ------------------------- | ----------------------------------------------- |
-| `model_name`   | `r941_prom_sup_g5014`     | ONT basecalling model name, used by `modcall`/`modkit`. |
-| `platform`     | `ont_r9_guppy`            | Platform string, used by clair3/clairS.          |
+### LOCATE v1.4 Methylation & Promoter/TSS Aggregation
 
+| Parameter | Default | Description |
+| --------- | ------- | ----------- |
+| `methylation_shared_normal_frame` | `true` | Matched ONT: haplotag both normal and tumour BAMs with normal `LONGPHASE` VCF so `H1`/`H2` align across the genome (including LOH). |
+| `methylation_model` / `methylation_engine` | `binomial` / `quadrature` | Likelihood (`binomial`/`betabinom`) and engine (`quadrature` exact 2D default, or `svi`). |
+| `methylation_grid_size` | `101` | Quadrature grid resolution per axis. |
+| `methylation_tau_lo` / `methylation_tau_hi` | `0.30` / `0.70` | `U / S / C` methylation state boundaries. |
+| `run_methylation_taxonomy` | `true` | Run `AGGREGATE_PROMOTERS` (requires `--reftss_promoters`). |
+| `reftss_promoters` | `null` | refTSS promoter table CSV (`gene,chrom,strand,tss_start,tss_end,prom_start,prom_end`). |
+| `methylation_tss_flank` | `200` | Half-window in bp around refTSS clusters for core TSS aggregation (`*_tss_reftss.csv`). |
+| `imprinted_genes` | `null` | Optional gene list to exclude imprinted promoters. |
+| `methylation_p_asm_threshold` / `_tsm_` / `_nsm_` | `0.9` | Posterior probability thresholds for promoter/TSS fractions. |
 
-# Outputs
-All outputs are written under `${outdir}`, organized per-process (see
-`config/*.config` for the exact `publishDir` layout). Key outputs per
-`{sampleID}` (and `{chr}` where applicable):
+---
 
-| Directory                         | Description                                                                                   |
-| ----------------------------------- | -------------------------------------------------------------------------------------------- |
-| `whatshap/`                         | Phased normal VCF (short-read branch) from `samtools mpileup` + `whatshap phase`.            |
-| `longphase/`                        | Phased normal VCF (long-read branch) from `longphase modcall`/`phase`.                       |
-| `haplotag/` / `haplotagphase/`      | Tumor BAM haplotagged with the normal phase, and the read-based phased tumor VCF.            |
-| `shapeit4/`                         | Population-phased tumor VCF (SHAPEIT4), plus its index.                                       |
-| `battenberg_phase/`                 | Tumor VCF annotated with `BAF_H1`, `BAF_H2`, `DP_T`, `DP_N`, `SEGMENT_H1` INFO fields, and with `GT` corrected (haplotype-swapped) where Battenberg's PCF segmentation indicates a phase switch. This corrected VCF is also realigned so that H1 matches the normal sample's H1 frame where possible. `DP_T`/`DP_N` are raw, un-normalized per-position depths -- a genome-wide-normalized depth ratio must be derived downstream once all chromosomes for a sample are combined. |
-| `haplotag_corrected/`               | Tumor BAM re-haplotagged using the `battenberg_phase` corrected VCF — this is the BAM used for haplotype-split methylation extraction. |
-| `modkit/` / `methylation_haplotype/`| Per-haplotype methylation calls (modkit pileup) and DMR results, computed on the corrected haplotype split. |
-| `pipeline_info/`                    | Nextflow execution report, timeline, trace and DAG.                                           |
-| `locate/{sampleID}/tables/`         | Per-chromosome BAF/DP_T/DP_N tables (from Battenberg VCF, unnormalized DR) plus a genome-wide-concatenated, DR-renormalized table for the sample, and haplotype methylation tables (from modkit bedMethyl). Produced only when `run_locate = true`. |
-| `locate/{sampleID}/segmentation/`   | Per-chromosome change-point CSVs from multivariate ClaSP, plus a merged genome-wide breakpoint CSV (with a forced breakpoint at every chromosome start). Produced only when `run_locate = true` and `run_segmentation = true`. |
-| `locate/{sampleID}/cn/`             | Genome-wide copy-number inference results (`CN_Major`, `CN_minor`, `states`, `purity`, `ploidy`) plus a one-row `*_purity_ploidy.csv` summary. Produced only when `run_locate = true`. |
-| `locate/{sampleID}/methylation/`    | Per-chromosome betaT summaries (`betaT_h1/h2_med/lo/hi`) and ASM results on the inferred tumour-only counts (`BF10_med/lo/hi`, `P_ASM_med/lo/hi`, `asm_call`). Tumour purity (`rho`) is read per sample from `locate/{sampleID}/cn/`'s purity estimate, not a fixed pipeline-wide value, since methylation samples are necessarily contaminated by normal tissue at differing rates. Produced only in the long-read branch when `run_locate = true`. |
+## Compute Resources
+
+Process resource labels live in [config/base.config](config/base.config) (with `config/gel.config` available for Genomics England / HPC overrides):
+
+| Label | CPUs / Memory / Time | Key processes |
+| ----- | -------------------- | ------------- |
+| `process_single` | `1` / `10 GB * attempt` / `1 h` | Lightweight table/index steps |
+| `process_low` | `4` / `20 GB * attempt` / `1 h` | `SEGMENTATION`, `CN_PLOT`, `CN_DIAGNOSTIC_PLOT`, `PHASE_SOMATIC`, `BATTENBERG_PHASE` |
+| `process_medium` | `8` / `30 GB * attempt` / `2 h` | `HAPLOTAG_BAM`, `MODKIT`, `SHAPEIT4` |
+| `process_high` | `4` / `16 GB * attempt` / `6 h` | `CN_INFERENCE` (segment-level HMM, `<1 GB` typical), `CLASSIFY_POSTERIOR` (exact 2D quadrature, `~350 MB` per 100k CpGs), `LONGPHASE` |
+| `process_high_mem` | `4` / `32 GB * attempt` / `8 h` | High-memory fallback label |
+| `process_high_long` | `12` / `80 GB * attempt` / `48 h` | `CLAIR3`, `CLAIRS` |
+
+---
+
+## Outputs
+
+All outputs are published under `${outdir}` (see `config/*.config` for exact patterns):
+
+| Directory / File | Description |
+| ---------------- | ----------- |
+| `variant_calling/` | Germline (`clair3/` / `mpileup/`) and somatic (`clairS/`) VCFs. |
+| `longphase/` or `whatshap/` | Phased normal VCFs. |
+| `haplotag/` / `haplotagphase/` / `shapeit4/` | Initial tumour haplotagging, read phasing, and population-phased VCFs. |
+| `battenberg_phase/{sampleID}/` | Per-chromosome `*_battenberg.vcf.gz` (for `LOCATE_CN`) and `*_battenberg_haplotag.vcf.gz` (for short-read-normal haplotagging), plus genome-wide concatenated VCF. |
+| `haplotag_corrected/{sampleID}/` | Final haplotagged tumour BAMs (`HP`/`PS` tags in the shared normal `LONGPHASE` frame for matched ONT, or Battenberg-corrected `SHAPEIT4` frame for short-read normal). |
+| `modkit/{sampleID}/` | Per-haplotype (`H1`/`H2`) and full-depth total-BAM (`Tumor_*`) bedMethyl files (`.bed.gz` + `.tbi`). |
+| `locate/{sampleID}/tables/` | Genome-wide DR-normalized BAF/DR/(VAF) table, binned chromosome tables, and lossless per-chromosome methylation tables. |
+| `locate/{sampleID}/segmentation/` | Per-chromosome PELT breakpoints and merged genome-wide breakpoints CSV. |
+| `locate/{sampleID}/cn/` | Genome-wide CN calls (`*_cn.csv`), expanded segments (`*_cn_segments.csv`), purity/ploidy summary with 2D posteriors (`*_purity_ploidy.csv`), per-segment CN posteriors (`*_segment_posteriors.csv`), diagnostics `.npz`, and **2 QC plots**: **`{sampleID}_cn_plot.png`** (genome-wide BAF/DR/VAF/CN/`P(MAP)` tracks) and **`{sampleID}_cn_diagnostic_plot.png`** (4-panel ELBO, purity/ploidy posteriors, and 2D landscape). |
+| `locate/{sampleID}/cn_haplotype_map/` | Per-chromosome oriented `(CN_h1, CN_h2)` intervals in the BAM haplotag frame. |
+| `locate/{sampleID}/methylation/classify_posterior/` | Per-chromosome CpG posteriors (`betaT`, `L2` U/S/C, `L1L2`, `P_ASM`, matched `L4`/`P_TSM`/`P_NSM`, and total-BAM `L2_total`). |
+| `locate/methylation/promoters/{sampleID}_promoters_reftss.csv` | Genome-wide refTSS promoter summary (including LOH/CNLOH retained-allele TSM/NSM and total-BAM `L2_total` fractions; per-chromosome CSVs under `locate/{sampleID}/methylation/promoters/`). |
+| `locate/methylation/tss/{sampleID}_tss_reftss.csv` | Genome-wide core TSS (`±200 bp` around refTSS clusters) summary (per-chromosome CSVs under `locate/{sampleID}/methylation/tss/`). |
+| `locate/somatic/{sampleID}_somatic_phased.csv` | Genome-wide somatic SNVs phased to `H1`/`H2` with Bayesian posteriors, CN deletion-conflict checks, clonal multiplicity/timing, and `in_low_mappability` flags (per-chromosome CSVs under `locate/{sampleID}/somatic/`). |
+| `pipeline_info/` | Nextflow execution report, timeline, trace, and DAG. |
