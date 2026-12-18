@@ -7,7 +7,7 @@ process PREPARE_TABLE_METHYLATION {
     container { params.locate_image }
 
     input:
-      tuple val(meta), path(h1_tumor), path(h1_tumor_tbi), path(h2_tumor), path(h2_tumor_tbi), path(h1_normal), path(h1_normal_tbi), path(h2_normal), path(h2_normal_tbi), path(tumor_phased_vcf), path(normal_phased_vcf), path(cn_map), path(total_tumor)
+      tuple val(meta), path(h1_tumor), path(h1_tumor_tbi), path(h2_tumor), path(h2_tumor_tbi), path(h1_normal, stageAs: 'opt_h1n/*'), path(h1_normal_tbi, stageAs: 'opt_h1ni/*'), path(h2_normal, stageAs: 'opt_h2n/*'), path(h2_normal_tbi, stageAs: 'opt_h2ni/*'), path(tumor_phased_vcf, stageAs: 'opt_tvcf/*'), path(normal_phased_vcf, stageAs: 'opt_nvcf/*'), path(cn_map, stageAs: 'opt_cn/*'), path(total_tumor, stageAs: 'opt_tot/*')
 
     output:
       tuple val(meta), path('*_methylation_table.csv'), emit: 'table'

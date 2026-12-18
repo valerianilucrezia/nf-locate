@@ -7,7 +7,7 @@ process PHASE_SOMATIC {
     container { params.locate_image }
 
     input:
-      tuple val(meta), path(somatic_vcf), path(haplotagged_bam), path(haplotagged_bai), path(cn_map), path(purity_ploidy), path(low_mappability_bed)
+      tuple val(meta), path(somatic_vcf), path(haplotagged_bam), path(haplotagged_bai), path(cn_map, stageAs: 'opt_cn/*'), path(purity_ploidy), path(low_mappability_bed, stageAs: 'opt_lm/*')
 
     output:
       tuple val(meta), path('*_somatic_phased.csv'), emit: 'phased'

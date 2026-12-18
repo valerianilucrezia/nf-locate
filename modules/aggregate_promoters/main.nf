@@ -7,7 +7,7 @@ process AGGREGATE_PROMOTERS {
     container { params.locate_image }
 
     input:
-      tuple val(meta), path(classified), path(cn_segments), path(reftss_promoters), path(imprinted_genes)
+      tuple val(meta), path(classified), path(cn_segments, stageAs: 'opt_cn/*'), path(reftss_promoters), path(imprinted_genes, stageAs: 'opt_imp/*')
 
     output:
       tuple val(meta), path('*_promoters.csv'), emit: 'promoters'
