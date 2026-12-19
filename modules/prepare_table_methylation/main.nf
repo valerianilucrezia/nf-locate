@@ -13,16 +13,22 @@ process PREPARE_TABLE_METHYLATION {
       tuple val(meta), path('*_methylation_table.csv'), emit: 'table'
 
     script:
-    def has_normal   = h1_normal.name != 'NO_FILE' && h2_normal.name != 'NO_FILE'
+    def has_h1n      = h1_normal.toString().tokenize('/').last() != 'NO_FILE'
+    def has_h2n      = h2_normal.toString().tokenize('/').last() != 'NO_FILE'
+    def has_tvcf     = tumor_phased_vcf.toString().tokenize('/').last() != 'NO_FILE'
+    def has_nvcf     = normal_phased_vcf.toString().tokenize('/').last() != 'NO_FILE'
+    def has_cn       = cn_map.toString().tokenize('/').last() != 'NO_FILE'
+    def has_tot      = total_tumor.toString().tokenize('/').last() != 'NO_FILE'
+    def has_normal   = has_h1n && has_h2n
     def mode         = has_normal ? 'matched' : 'tumour-only'
     def normal_args  = has_normal ? "--h1-normal ${h1_normal} --h2-normal ${h2_normal}" : ''
-    def shared_frame = has_normal && tumor_phased_vcf.name == 'NO_FILE' && normal_phased_vcf.name != 'NO_FILE'
-    def reorient     = has_normal && tumor_phased_vcf.name != 'NO_FILE' && normal_phased_vcf.name != 'NO_FILE'
+    def shared_frame = has_normal && !has_tvcf && has_nvcf
+    def reorient     = has_normal && has_tvcf && has_nvcf
     def vcf_args     = shared_frame
         ? "--shared-phased-vcf ${normal_phased_vcf}"
         : (reorient ? "--tumor-vcf ${tumor_phased_vcf} --normal-vcf ${normal_phased_vcf}" : '')
-    def cn_arg       = cn_map.name != 'NO_FILE' ? "--cn-map ${cn_map}" : ''
-    def total_arg    = total_tumor.name != 'NO_FILE' ? "--total-tumor ${total_tumor}" : ''
+    def cn_arg       = has_cn ? "--cn-map ${cn_map}" : ''
+    def total_arg    = has_tot ? "--total-tumor ${total_tumor}" : ''
     """
     locate prepare-table from-bed \
         --analysis-mode ${mode} \

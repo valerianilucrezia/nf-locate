@@ -13,8 +13,10 @@ process PHASE_SOMATIC {
       tuple val(meta), path('*_somatic_phased.csv'), emit: 'phased'
 
     script:
-    def cn_arg  = cn_map.name != 'NO_FILE' ? "--cn-map ${cn_map}" : ''
-    def map_arg = low_mappability_bed.name != 'NO_FILE' ? "--low-mappability-bed ${low_mappability_bed}" : ''
+    def has_cn  = cn_map.toString().tokenize('/').last() != 'NO_FILE'
+    def has_lm  = low_mappability_bed.toString().tokenize('/').last() != 'NO_FILE'
+    def cn_arg  = has_cn ? "--cn-map ${cn_map}" : ''
+    def map_arg = has_lm ? "--low-mappability-bed ${low_mappability_bed}" : ''
     """
     export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
     rho=\$(awk -F',' 'NR==1{for(i=1;i<=NF;i++) if(\$i=="purity") c=i} NR==2{print \$c}' ${purity_ploidy})

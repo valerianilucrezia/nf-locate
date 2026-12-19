@@ -25,7 +25,7 @@ process MERGE_BREAKPOINTS {
     script:
     // a single staged file arrives as a lone Path, which iterates over its name elements
     def binned_list = (binned_chrom_tables instanceof java.nio.file.Path) ? [binned_chrom_tables] : binned_chrom_tables
-    def has_binned  = binned_list.any { it.name != 'NO_FILE' }
+    def has_binned  = binned_list.any { it.toString().tokenize('/').last() != 'NO_FILE' }
     def binned_arg  = has_binned ? '--binned-tables-dir binned' : ''
     """
     locate prepare-table merge-breakpoints \

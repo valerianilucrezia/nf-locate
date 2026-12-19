@@ -14,8 +14,10 @@ process AGGREGATE_PROMOTERS {
       tuple val(meta), path('*_tss.csv'), emit: 'tss'
 
     script:
-    def cn_arg   = cn_segments.name != 'NO_FILE' ? "--cn ${cn_segments} --cn-fmt nf-locate" : ''
-    def excl_arg = imprinted_genes.name != 'NO_FILE' ? "--exclude-imprinted ${imprinted_genes}" : ''
+    def has_cn   = cn_segments.toString().tokenize('/').last() != 'NO_FILE'
+    def has_imp  = imprinted_genes.toString().tokenize('/').last() != 'NO_FILE'
+    def cn_arg   = has_cn ? "--cn ${cn_segments} --cn-fmt nf-locate" : ''
+    def excl_arg = has_imp ? "--exclude-imprinted ${imprinted_genes}" : ''
     def pAsm     = params.methylation_p_asm_threshold ?: 0.9
     def pTsm     = params.methylation_p_tsm_threshold ?: 0.9
     def pNsm     = params.methylation_p_nsm_threshold ?: 0.9
