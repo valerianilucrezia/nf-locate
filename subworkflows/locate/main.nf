@@ -78,9 +78,14 @@ workflow LOCATE_CN {
             chrom_by_sample = chrom_tables.map { meta, f -> [meta.subMap('sampleID'), meta, f] }
             chrom_have_vaf = chrom_by_sample.combine(somatic_by_sample, by: 0)
                 .map { key, meta, f, st -> [meta, f, st] }
-            chrom_no_vaf = chrom_by_sample.join(somatic_by_sample, by: 0, remainder: true)
-                .filter { key, meta, f, st -> st == null }
-                .map { key, meta, f, st -> [meta, f] }
+            // Group chromosomes per sampleID first so join(remainder: true) is 1-to-1;
+            // a raw many-to-1 join only matches 1 chromosome per sample and duplicates the rest.
+            chrom_no_vaf = chrom_by_sample.groupTuple(by: 0)
+                .join(somatic_by_sample, by: 0, remainder: true)
+                .filter { key, metas, fs, st -> st == null }
+                .flatMap { key, metas, fs, st ->
+                    (0..<metas.size()).collect { i -> [metas[i], fs[i]] }
+                }
 
             chrom_tables_with_vaf = ALIGN_VAF_CHROM(chrom_have_vaf).table.mix(chrom_no_vaf)
 
